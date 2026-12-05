@@ -276,7 +276,12 @@ function detectInCanvas(cvs) {
   if (detector) {
     return detector.detect(cvs).then(function (codes) {
       if (codes && codes.length > 0) {
-        return { data: codes[0].rawValue || '', corners: cornersFromBarcode(codes[0]) };
+        var hasPoints = !!(codes[0].cornerPoints && codes[0].cornerPoints.length === 4);
+        return {
+          data: codes[0].rawValue || '',
+          corners: cornersFromBarcode(codes[0]),
+          approx: !hasPoints
+        };
       }
       return runJsqr(); // empty result must still fall back to jsQR
     }).catch(function () { return runJsqr(); });
@@ -294,6 +299,7 @@ function jsqrDetect(cvs) {
   var L = code.location;
   return {
     data: code.data,
+    approx: false,
     corners: [
       { x: L.topLeftCorner.x, y: L.topLeftCorner.y },
       { x: L.topRightCorner.x, y: L.topRightCorner.y },
@@ -428,9 +434,12 @@ function detectWithStrategies(src) {
     if (enhance) stretchContrast(work);
     return detectInCanvas(work).then(function (hit) {
       if (!hit || !hit.corners) return null;
-      return hit.corners.map(function (p) {
-        return { x: p.x / mapScale + ox, y: p.y / mapScale + oy };
-      });
+      return {
+        approx: !!hit.approx,
+        corners: hit.corners.map(function (p) {
+          return { x: p.x / mapScale + ox, y: p.y / mapScale + oy };
+        })
+      };
     }).catch(function () { return null; });
   }
   function drawFull(cap) {
@@ -456,9 +465,58 @@ function detectWithStrategies(src) {
   ];
   var chain = Promise.resolve(null);
   steps.forEach(function (fn) {
-    chain = chain.then(function (found) { return found || fn(); });
+    chain = chain.then(function (found) {
+      if (found && !found.approx) return found; // exact corners: done
+      return fn().then(function (r) {
+        if (r && !r.approx) return r;
+        return found || r; // keep an approximate hit as a fallback
+      });
+    });
   });
   return chain;
+}
+
+// Square crop centered on the QR (used when the corner positions are only
+// approximate, and to re-center a warped image).
+function centeredCropCanvas(src, corners, factor) {
+  var cx = 0, cy = 0;
+  corners.forEach(function (p) { cx += p.x; cy += p.y; });
+  cx /= 4; cy /= 4;
+  var sideLen = 0;
+  for (var i = 0; i < 4; i++) {
+    var a = corners[i], b = corners[(i + 1) % 4];
+    sideLen += Math.sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y));
+  }
+  sideLen /= 4;
+  var side = Math.min(sideLen * factor, src.width, src.height);
+  if (side < 20) return null;
+  var sx = Math.max(0, Math.min(src.width - side, cx - side / 2));
+  var sy = Math.max(0, Math.min(src.height - side, cy - side / 2));
+  var out = document.createElement('canvas');
+  out.width = 880; out.height = 880;
+  var ctx = out.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, 880, 880);
+  ctx.drawImage(src, sx, sy, side, side, 0, 0, 880, 880);
+  return out;
+}
+
+// Produce the final QR image: straighten with a perspective warp, then
+// re-detect and re-center so the code sits in the middle with even margins.
+function finalizeQRCrop(src, hit) {
+  if (!hit || !hit.corners) return null;
+  if (hit.approx) return centeredCropCanvas(src, hit.corners, 1.25);
+  var warped = warpQR(src, expandCorners(hit.corners, 1.18), 880);
+  if (!warped) return centeredCropCanvas(src, hit.corners, 1.25);
+  var det = jsqrDetect(warped);
+  if (det && det.corners) {
+    var touches = det.corners.some(function (p) {
+      return p.x < 10 || p.y < 10 || p.x > 870 || p.y > 870;
+    });
+    if (touches) return centeredCropCanvas(src, hit.corners, 1.35) || warped;
+    return centeredCropCanvas(warped, det.corners, 1.22) || warped;
+  }
+  return warped;
 }
 
 // For a photo-chosen QR image: detect the QR and return a straightened,
@@ -467,11 +525,11 @@ function tryCropQR(d) {
   var full = document.createElement('canvas');
   full.width = d.img.naturalWidth; full.height = d.img.naturalHeight;
   full.getContext('2d').drawImage(d.img, 0, 0);
-  return detectWithStrategies(full).then(function (corners) {
-    if (!corners) return null;
-    var warped = warpQR(full, expandCorners(corners, 1.18), 880);
-    if (!warped) return null;
-    return canvasToData(warped);
+  return detectWithStrategies(full).then(function (hit) {
+    if (!hit) return null;
+    var out = finalizeQRCrop(full, hit);
+    if (!out) return null;
+    return canvasToData(out);
   }).catch(function () { return null; });
 }
 
@@ -610,17 +668,20 @@ function captureFrame() {
     closeCamera();
     render();
   };
-  var tryWarp = function (corners) {
-    var warped = warpQR(work2, expandCorners(corners, 1.18), 880);
-    if (!warped) return false;
-    canvasToData(warped).then(function (d) { finish(d); });
-    return true;
-  };
   // Re-detect on the exact captured frame, so the crop lines up with the
   // picture actually saved (the live-detection corners may already be stale).
-  detectWithStrategies(work2).then(function (corners) {
-    if (corners && tryWarp(corners)) return;
-    if (lastHit && lastHit.corners && Date.now() - lastHit.t < 3000 && tryWarp(lastHit.corners)) return;
+  detectWithStrategies(work2).then(function (hit) {
+    var useHit = hit;
+    if (!useHit && lastHit && lastHit.corners && Date.now() - lastHit.t < 3000) {
+      useHit = { corners: lastHit.corners, approx: !!lastHit.approx };
+    }
+    if (useHit) {
+      var out = finalizeQRCrop(work2, useHit);
+      if (out) {
+        canvasToData(out).then(function (d) { finish(d); });
+        return;
+      }
+    }
     canvasToData(work2).then(function (d) { finish(d); });
   }).catch(function () {
     canvasToData(work2).then(function (d) { finish(d); });
