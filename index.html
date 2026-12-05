@@ -257,33 +257,37 @@ document.getElementById('rows4').onclick = function () { rows = 4; render(); };
 
 /* ---------- QR detection & straightening crop ---------- */
 // corners are [topLeft, topRight, bottomRight, bottomLeft] in source pixels.
+function cornersFromBarcode(c) {
+  if (c.cornerPoints && c.cornerPoints.length === 4) {
+    return c.cornerPoints.map(function (p) { return { x: p.x, y: p.y }; });
+  }
+  if (c.boundingBox) {
+    var b = c.boundingBox;
+    return [
+      { x: b.x, y: b.y }, { x: b.x + b.width, y: b.y },
+      { x: b.x + b.width, y: b.y + b.height }, { x: b.x, y: b.y + b.height }
+    ];
+  }
+  return null;
+}
+
 function detectInCanvas(cvs) {
-  var w = cvs.width, h = cvs.height;
+  var runJsqr = function () { return jsqrDetect(cvs); };
   if (detector) {
     return detector.detect(cvs).then(function (codes) {
       if (codes && codes.length > 0) {
-        var c = codes[0];
-        var corners = null;
-        if (c.cornerPoints && c.cornerPoints.length === 4) {
-          corners = c.cornerPoints.map(function (p) { return { x: p.x, y: p.y }; });
-        } else if (c.boundingBox) {
-          var b = c.boundingBox;
-          corners = [
-            { x: b.x, y: b.y }, { x: b.x + b.width, y: b.y },
-            { x: b.x + b.width, y: b.y + b.height }, { x: b.x, y: b.y + b.height }
-          ];
-        }
-        return { data: c.rawValue || '', corners: corners };
+        return { data: codes[0].rawValue || '', corners: cornersFromBarcode(codes[0]) };
       }
-      return null;
-    }).catch(function () { return jsqrDetect(cvs, w, h); });
+      return runJsqr(); // empty result must still fall back to jsQR
+    }).catch(function () { return runJsqr(); });
   }
-  return Promise.resolve(jsqrDetect(cvs, w, h));
+  return Promise.resolve(runJsqr());
 }
 
-function jsqrDetect(cvs, w, h) {
+function jsqrDetect(cvs) {
   if (!window.jsQR) return null;
-  var ctx = cvs.getContext('2d');
+  var w = cvs.width, h = cvs.height;
+  var ctx = cvs.getContext('2d', { willReadFrequently: true });
   var data = ctx.getImageData(0, 0, w, h);
   var code = window.jsQR(data.data, w, h, { inversionAttempts: 'attemptBoth' });
   if (!code) return null;
@@ -297,6 +301,33 @@ function jsqrDetect(cvs, w, h) {
       { x: L.bottomLeftCorner.x, y: L.bottomLeftCorner.y }
     ]
   };
+}
+
+// Boost contrast in place (helps with haze, glare and dim light).
+function stretchContrast(cvs) {
+  var w = cvs.width, h = cvs.height;
+  var ctx = cvs.getContext('2d', { willReadFrequently: true });
+  var id = ctx.getImageData(0, 0, w, h);
+  var a = id.data, n = w * h;
+  var hist = new Array(256).fill(0);
+  var grays = new Uint8Array(n);
+  for (var i = 0; i < n; i++) {
+    var g = Math.round((a[i * 4] * 299 + a[i * 4 + 1] * 587 + a[i * 4 + 2] * 114) / 1000);
+    grays[i] = g;
+    hist[g]++;
+  }
+  var lo = 0, hi = 255, acc = 0, k;
+  for (k = 0; k < 256; k++) { acc += hist[k]; if (acc > n * 0.02) { lo = k; break; } }
+  acc = 0;
+  for (k = 255; k >= 0; k--) { acc += hist[k]; if (acc > n * 0.02) { hi = k; break; } }
+  if (hi - lo < 10) return;
+  var lut = new Uint8Array(256);
+  for (k = 0; k < 256; k++) lut[k] = Math.max(0, Math.min(255, Math.round((k - lo) * 255 / (hi - lo))));
+  for (var j = 0; j < n; j++) {
+    var v = lut[grays[j]];
+    a[j * 4] = v; a[j * 4 + 1] = v; a[j * 4 + 2] = v;
+  }
+  ctx.putImageData(id, 0, 0);
 }
 
 // Solve the perspective transform that maps unit square corners
@@ -389,24 +420,56 @@ function canvasToData(canvas) {
   });
 }
 
-// For a photo-chosen QR image: detect the QR and return a straightened crop,
-// or null when no QR is found.
+// For a photo-chosen QR image: detect the QR (trying several strategies)
+// and return a straightened crop, or null when no QR is found.
 function tryCropQR(d) {
-  var maxSide = 1200;
-  var scale = Math.min(1, maxSide / Math.max(d.img.naturalWidth, d.img.naturalHeight));
-  var aw = Math.max(1, Math.round(d.img.naturalWidth * scale));
-  var ah = Math.max(1, Math.round(d.img.naturalHeight * scale));
-  work.width = aw; work.height = ah;
-  work.getContext('2d').drawImage(d.img, 0, 0, aw, ah);
-  return detectInCanvas(work).then(function (hit) {
-    if (!hit || !hit.corners) return null;
-    var full = document.createElement('canvas');
-    full.width = d.img.naturalWidth; full.height = d.img.naturalHeight;
-    full.getContext('2d').drawImage(d.img, 0, 0);
-    var corners = expandCorners(hit.corners.map(function (p) {
-      return { x: p.x / scale, y: p.y / scale };
-    }), 1.18);
-    var warped = warpQR(full, corners, 880);
+  var W = d.img.naturalWidth, H = d.img.naturalHeight;
+  var full = document.createElement('canvas');
+  full.width = W; full.height = H;
+  full.getContext('2d').drawImage(d.img, 0, 0);
+
+  function attempt(draw, mapScale, ox, oy, enhance) {
+    draw();
+    if (enhance) stretchContrast(work);
+    return detectInCanvas(work).then(function (hit) {
+      if (!hit || !hit.corners) return null;
+      return hit.corners.map(function (p) {
+        return { x: p.x / mapScale + ox, y: p.y / mapScale + oy };
+      });
+    }).catch(function () { return null; });
+  }
+  function drawFull(cap) {
+    var s = Math.min(1, cap / Math.max(W, H));
+    work.width = Math.max(1, Math.round(W * s));
+    work.height = Math.max(1, Math.round(H * s));
+    work.getContext('2d').drawImage(d.img, 0, 0, work.width, work.height);
+    return s;
+  }
+  function drawCenter(cap) {
+    var side = Math.round(Math.min(W, H) * 0.8);
+    var sx = Math.round((W - side) / 2), sy = Math.round((H - side) / 2);
+    var s = Math.min(1, cap / side);
+    work.width = Math.max(1, Math.round(side * s));
+    work.height = work.width;
+    work.getContext('2d').drawImage(d.img, sx, sy, side, side, 0, 0, work.width, work.height);
+    return { s: s, sx: sx, sy: sy };
+  }
+
+  var sFull = { v: 1 }, cInfo = { v: null };
+  var strategies = [
+    function () { sFull.v = drawFull(1600); return attempt(function () {}, sFull.v, 0, 0, false); },
+    function () { cInfo.v = drawCenter(1600); return attempt(function () {}, cInfo.v.s, cInfo.v.sx, cInfo.v.sy, false); },
+    function () { sFull.v = drawFull(1600); return attempt(function () {}, sFull.v, 0, 0, true); },
+    function () { cInfo.v = drawCenter(1600); return attempt(function () {}, cInfo.v.s, cInfo.v.sx, cInfo.v.sy, true); }
+  ];
+  // note: draw happens inside each strategy via the closures above
+  var chain = Promise.resolve(null);
+  strategies.forEach(function (fn) {
+    chain = chain.then(function (found) { return found || fn(); });
+  });
+  return chain.then(function (corners) {
+    if (!corners) return null;
+    var warped = warpQR(full, expandCorners(corners, 1.18), 880);
     if (!warped) return null;
     return canvasToData(warped);
   }).catch(function () { return null; });
@@ -475,19 +538,38 @@ function startDetect() {
   var busy = false;
   var startedAt = Date.now();
   var hintShown = false;
+  var stratIdx = 0;
   camTimer = setInterval(function () {
     if (busy || !camVideo.videoWidth) return;
     busy = true;
     var vw = camVideo.videoWidth, vh = camVideo.videoHeight;
-    var scale = Math.min(1, 1024 / vw);
-    var aw = Math.max(1, Math.round(vw * scale));
-    var ah = Math.max(1, Math.round(vh * scale));
-    work.width = aw; work.height = ah;
-    work.getContext('2d').drawImage(camVideo, 0, 0, aw, ah);
+    var strat = stratIdx++ % 3;
+    var mapScale = 1, ox = 0, oy = 0;
+    var wctx = work.getContext('2d', { willReadFrequently: true });
+    if (strat === 1) {
+      // center crop at native resolution: gives the QR the most pixels
+      var side = Math.round(Math.min(vw, vh) * 0.78);
+      var sx = Math.round((vw - side) / 2), sy = Math.round((vh - side) / 2);
+      mapScale = Math.min(1, 1100 / side);
+      work.width = Math.max(1, Math.round(side * mapScale));
+      work.height = work.width;
+      wctx.drawImage(camVideo, sx, sy, side, side, 0, 0, work.width, work.height);
+      ox = sx; oy = sy;
+    } else {
+      mapScale = Math.min(1, 1024 / vw);
+      work.width = Math.max(1, Math.round(vw * mapScale));
+      work.height = Math.max(1, Math.round(vh * mapScale));
+      wctx.drawImage(camVideo, 0, 0, work.width, work.height);
+      if (strat === 2) stretchContrast(work);
+    }
     detectInCanvas(work).then(function (hit) {
       busy = false;
-      if (hit && hit.corners) {
-        hit.scale = scale;
+      if (hit) {
+        if (hit.corners) {
+          hit.corners = hit.corners.map(function (p) {
+            return { x: p.x / mapScale + ox, y: p.y / mapScale + oy };
+          });
+        }
         var now = Date.now();
         if (lastHit && hit.data === lastHit.data && now - lastHit.t < 2000) {
           hit.count = (lastHit.count || 1) + 1;
@@ -528,18 +610,29 @@ function captureFrame() {
     closeCamera();
     render();
   };
+  var tryWarp = function (corners) {
+    var warped = warpQR(work2, expandCorners(corners, 1.18), 880);
+    if (!warped) return false;
+    canvasToData(warped).then(function (d) { finish(d); });
+    return true;
+  };
   if (lastHit && lastHit.corners && Date.now() - lastHit.t < 3000) {
-    var s = lastHit.scale || 1;
-    var corners = expandCorners(lastHit.corners.map(function (p) {
-      return { x: p.x / s, y: p.y / s };
-    }), 1.18);
-    var warped = warpQR(work2, corners, 880);
-    if (warped) {
-      canvasToData(warped).then(function (d) { finish(d); });
-      return;
-    }
+    if (tryWarp(lastHit.corners)) return;
   }
-  canvasToData(work2).then(function (d) { finish(d); });
+  // No usable corners: run detection once on the captured frame itself.
+  var s = Math.min(1, 1024 / vw);
+  work.width = Math.max(1, Math.round(vw * s));
+  work.height = Math.max(1, Math.round(vh * s));
+  work.getContext('2d').drawImage(work2, 0, 0, work.width, work.height);
+  detectInCanvas(work).then(function (hit) {
+    if (hit && hit.corners) {
+      var corners = hit.corners.map(function (p) { return { x: p.x / s, y: p.y / s }; });
+      if (tryWarp(corners)) return;
+    }
+    canvasToData(work2).then(function (d) { finish(d); });
+  }).catch(function () {
+    canvasToData(work2).then(function (d) { finish(d); });
+  });
 }
 
 /* ---------- collage ---------- */
