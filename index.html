@@ -420,16 +420,11 @@ function canvasToData(canvas) {
   });
 }
 
-// For a photo-chosen QR image: detect the QR (trying several strategies)
-// and return a straightened crop, or null when no QR is found.
-function tryCropQR(d) {
-  var W = d.img.naturalWidth, H = d.img.naturalHeight;
-  var full = document.createElement('canvas');
-  full.width = W; full.height = H;
-  full.getContext('2d').drawImage(d.img, 0, 0);
-
-  function attempt(draw, mapScale, ox, oy, enhance) {
-    draw();
+// Try several detection strategies against a source canvas.
+// Resolves to the QR corners in source-canvas coordinates, or null.
+function detectWithStrategies(src) {
+  var W = src.width, H = src.height;
+  function attempt(mapScale, ox, oy, enhance) {
     if (enhance) stretchContrast(work);
     return detectInCanvas(work).then(function (hit) {
       if (!hit || !hit.corners) return null;
@@ -442,7 +437,7 @@ function tryCropQR(d) {
     var s = Math.min(1, cap / Math.max(W, H));
     work.width = Math.max(1, Math.round(W * s));
     work.height = Math.max(1, Math.round(H * s));
-    work.getContext('2d').drawImage(d.img, 0, 0, work.width, work.height);
+    work.getContext('2d').drawImage(src, 0, 0, work.width, work.height);
     return s;
   }
   function drawCenter(cap) {
@@ -451,23 +446,28 @@ function tryCropQR(d) {
     var s = Math.min(1, cap / side);
     work.width = Math.max(1, Math.round(side * s));
     work.height = work.width;
-    work.getContext('2d').drawImage(d.img, sx, sy, side, side, 0, 0, work.width, work.height);
+    work.getContext('2d').drawImage(src, sx, sy, side, side, 0, 0, work.width, work.height);
     return { s: s, sx: sx, sy: sy };
   }
-
-  var sFull = { v: 1 }, cInfo = { v: null };
-  var strategies = [
-    function () { sFull.v = drawFull(1600); return attempt(function () {}, sFull.v, 0, 0, false); },
-    function () { cInfo.v = drawCenter(1600); return attempt(function () {}, cInfo.v.s, cInfo.v.sx, cInfo.v.sy, false); },
-    function () { sFull.v = drawFull(1600); return attempt(function () {}, sFull.v, 0, 0, true); },
-    function () { cInfo.v = drawCenter(1600); return attempt(function () {}, cInfo.v.s, cInfo.v.sx, cInfo.v.sy, true); }
+  var steps = [
+    function () { var s = drawFull(1400); return attempt(s, 0, 0, false); },
+    function () { var c = drawCenter(1400); return attempt(c.s, c.sx, c.sy, false); },
+    function () { var s2 = drawFull(1400); return attempt(s2, 0, 0, true); }
   ];
-  // note: draw happens inside each strategy via the closures above
   var chain = Promise.resolve(null);
-  strategies.forEach(function (fn) {
+  steps.forEach(function (fn) {
     chain = chain.then(function (found) { return found || fn(); });
   });
-  return chain.then(function (corners) {
+  return chain;
+}
+
+// For a photo-chosen QR image: detect the QR and return a straightened,
+// centered crop, or null when no QR is found.
+function tryCropQR(d) {
+  var full = document.createElement('canvas');
+  full.width = d.img.naturalWidth; full.height = d.img.naturalHeight;
+  full.getContext('2d').drawImage(d.img, 0, 0);
+  return detectWithStrategies(full).then(function (corners) {
     if (!corners) return null;
     var warped = warpQR(full, expandCorners(corners, 1.18), 880);
     if (!warped) return null;
@@ -616,19 +616,11 @@ function captureFrame() {
     canvasToData(warped).then(function (d) { finish(d); });
     return true;
   };
-  if (lastHit && lastHit.corners && Date.now() - lastHit.t < 3000) {
-    if (tryWarp(lastHit.corners)) return;
-  }
-  // No usable corners: run detection once on the captured frame itself.
-  var s = Math.min(1, 1024 / vw);
-  work.width = Math.max(1, Math.round(vw * s));
-  work.height = Math.max(1, Math.round(vh * s));
-  work.getContext('2d').drawImage(work2, 0, 0, work.width, work.height);
-  detectInCanvas(work).then(function (hit) {
-    if (hit && hit.corners) {
-      var corners = hit.corners.map(function (p) { return { x: p.x / s, y: p.y / s }; });
-      if (tryWarp(corners)) return;
-    }
+  // Re-detect on the exact captured frame, so the crop lines up with the
+  // picture actually saved (the live-detection corners may already be stale).
+  detectWithStrategies(work2).then(function (corners) {
+    if (corners && tryWarp(corners)) return;
+    if (lastHit && lastHit.corners && Date.now() - lastHit.t < 3000 && tryWarp(lastHit.corners)) return;
     canvasToData(work2).then(function (d) { finish(d); });
   }).catch(function () {
     canvasToData(work2).then(function (d) { finish(d); });
