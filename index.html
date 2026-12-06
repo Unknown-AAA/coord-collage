@@ -80,9 +80,10 @@
     </div>
     <div id="result" style="margin-top:10px;"></div>
     <div class="row" id="dlRow" style="margin-top:10px; display:none;">
-      <button class="primary" id="saveBtn">画像を保存する</button>
-      <button id="shareBtn">共有する</button>
+      <button class="primary" id="saveBtn">写真アプリに保存する</button>
+      <button id="dlBtn">ファイルに保存する</button>
     </div>
+    <p class="note" id="saveNote" style="display:none;">iPhoneでは「写真アプリに保存する」を押すと共有シートが開きます。その中の「画像を保存」を選ぶと、写真アプリに直接入ります。</p>
   </div>
 </main>
 
@@ -250,6 +251,7 @@ document.getElementById('clearAll').onclick = function () {
   pairs = pairs.map(function () { return { coord: null, qr: null }; });
   document.getElementById('result').innerHTML = '';
   document.getElementById('dlRow').style.display = 'none';
+  document.getElementById('saveNote').style.display = 'none';
   render();
 };
 document.getElementById('rows3').onclick = function () { rows = 3; render(); };
@@ -729,32 +731,39 @@ document.getElementById('makeBtn').onclick = function () {
     img.alt = 'コラージュ';
     res.appendChild(img);
     document.getElementById('dlRow').style.display = 'flex';
+    document.getElementById('saveNote').style.display = 'block';
   }, 'image/jpeg', 0.92);
 };
 
-document.getElementById('saveBtn').onclick = function () {
+function collageFileName() {
+  var d = new Date();
+  function p2(n) { return (n < 10 ? '0' : '') + n; }
+  return 'collage_' + d.getFullYear() + p2(d.getMonth() + 1) + p2(d.getDate()) + '_' + p2(d.getHours()) + p2(d.getMinutes()) + '.jpg';
+}
+
+function downloadCollage() {
   if (!lastBlob) return;
   var url = URL.createObjectURL(lastBlob);
   var a = document.createElement('a');
-  var d = new Date();
-  function p2(n) { return (n < 10 ? '0' : '') + n; }
-  a.download = 'collage_' + d.getFullYear() + p2(d.getMonth() + 1) + p2(d.getDate()) + '_' + p2(d.getHours()) + p2(d.getMinutes()) + '.jpg';
+  a.download = collageFileName();
   a.href = url;
   document.body.appendChild(a);
   a.click();
   a.remove();
   setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
-};
+}
 
-document.getElementById('shareBtn').onclick = function () {
+document.getElementById('saveBtn').onclick = function () {
   if (!lastBlob) return;
-  var file = new File([lastBlob], 'collage.jpg', { type: 'image/jpeg' });
+  var file = new File([lastBlob], collageFileName(), { type: 'image/jpeg' });
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
     navigator.share({ files: [file] }).catch(function () {});
   } else {
-    alert('このブラウザでは共有が使えません。「画像を保存する」を使ってください。');
+    downloadCollage();
   }
 };
+
+document.getElementById('dlBtn').onclick = function () { downloadCollage(); };
 
 render();
 </script>
