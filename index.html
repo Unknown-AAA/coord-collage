@@ -31,6 +31,24 @@
   .cell .acts { position: absolute; left: 0; right: 0; bottom: 0; display: flex; gap: 4px; padding: 4px; background: rgba(255,255,255,.92); }
   .cell .acts button { flex: 1; font-size: 11px; padding: 6px 2px; }
   #result img { width: 100%; border-radius: 8px; border: 1px solid #dbe6f2; }
+  input[type="text"] { font: inherit; font-size: 14px; padding: 9px 10px; border: 1px solid #b9cfe6; border-radius: 9px; flex: 1; min-width: 120px; background: #fff; color: #223; }
+  #libGrid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 8px; }
+  .libItem { border: 1px solid #dbe6f2; border-radius: 10px; overflow: hidden; background: #fff; }
+  .libItem img { width: 100%; display: block; cursor: pointer; }
+  .libItem .meta { padding: 6px 8px; }
+  .libItem .nm { font-size: 13px; font-weight: 600; word-break: break-all; }
+  .libItem .dt { font-size: 11px; color: #789; }
+  /* view modal */
+  #viewModal { position: fixed; inset: 0; background: rgba(10,16,24,.96); display: none; flex-direction: column; z-index: 55; }
+  #viewModal.open { display: flex; }
+  #viewImgWrap { flex: 1; overflow: auto; display: flex; align-items: flex-start; justify-content: center; padding: 10px; }
+  #viewImg { max-width: 100%; border-radius: 8px; background: #fff; }
+  #viewBar { padding: 12px; background: rgba(10,16,24,.95); color: #fff; }
+  #viewName { text-align: center; font-size: 15px; margin-bottom: 8px; word-break: break-all; }
+  #viewBar .row { justify-content: center; margin-bottom: 8px; }
+  #viewBar .row:last-child { margin-bottom: 0; }
+  #viewBar button { background: #2b3c52; color: #fff; border-color: #48607f; }
+  #viewBar button.primary { background: #4a90d9; border-color: #4a90d9; }
   /* camera modal */
   #camModal { position: fixed; inset: 0; background: #000; display: none; flex-direction: column; z-index: 50; }
   #camModal.open { display: flex; }
@@ -84,6 +102,21 @@
       <button id="dlBtn">ファイルに保存する</button>
     </div>
     <p class="note" id="saveNote" style="display:none;">iPhoneでは「写真アプリに保存する」を押すと共有シートが開きます。その中の「画像を保存」を選ぶと、写真アプリに直接入ります。</p>
+    <div class="row" id="regRow" style="margin-top:10px; display:none;">
+      <input type="text" id="regName" placeholder="コラージュの名前（例：12月交換分）">
+      <button class="primary" id="regBtn">名前をつけて登録</button>
+    </div>
+    <p class="note" id="regDone" style="display:none;">登録しました。下の「4. 登録したコラージュ」から呼び出せます。</p>
+  </div>
+
+  <div class="panel">
+    <h2>4. 登録したコラージュ</h2>
+    <div class="row">
+      <input type="text" id="libSearch" placeholder="名前で検索">
+    </div>
+    <p class="note" id="libInfo">読み込み中…</p>
+    <div id="libGrid"></div>
+    <p class="note">画像をタップすると大きく表示できます。登録した画像はこの端末のブラウザの中に保存されます。機種変更やブラウザのデータ消去で消えることがあるので、大事なものは写真アプリにも残してください。</p>
   </div>
 </main>
 
@@ -98,6 +131,21 @@
     <div class="row">
       <button class="primary" id="shutterBtn">今すぐ撮影</button>
       <button id="camCancel">やめる</button>
+    </div>
+  </div>
+</div>
+<div id="viewModal">
+  <div id="viewImgWrap"><img id="viewImg" alt="登録したコラージュ"></div>
+  <div id="viewBar">
+    <div id="viewName"></div>
+    <div class="row">
+      <input type="text" id="viewRename" placeholder="名前を変更">
+      <button id="viewRenameBtn">変更</button>
+    </div>
+    <div class="row">
+      <button class="primary" id="viewSaveBtn">写真アプリに保存</button>
+      <button id="viewDelBtn">消す</button>
+      <button id="viewCloseBtn">閉じる</button>
     </div>
   </div>
 </div>
@@ -252,6 +300,8 @@ document.getElementById('clearAll').onclick = function () {
   document.getElementById('result').innerHTML = '';
   document.getElementById('dlRow').style.display = 'none';
   document.getElementById('saveNote').style.display = 'none';
+  document.getElementById('regRow').style.display = 'none';
+  document.getElementById('regDone').style.display = 'none';
   render();
 };
 document.getElementById('rows3').onclick = function () { rows = 3; render(); };
@@ -732,6 +782,9 @@ document.getElementById('makeBtn').onclick = function () {
     res.appendChild(img);
     document.getElementById('dlRow').style.display = 'flex';
     document.getElementById('saveNote').style.display = 'block';
+    document.getElementById('regRow').style.display = 'flex';
+    document.getElementById('regDone').style.display = 'none';
+    document.getElementById('regName').value = '';
   }, 'image/jpeg', 0.92);
 };
 
@@ -753,19 +806,233 @@ function downloadCollage() {
   setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
 }
 
-document.getElementById('saveBtn').onclick = function () {
-  if (!lastBlob) return;
-  var file = new File([lastBlob], collageFileName(), { type: 'image/jpeg' });
+function shareOrDownload(blob, filename) {
+  var file = new File([blob], filename, { type: 'image/jpeg' });
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
     navigator.share({ files: [file] }).catch(function () {});
   } else {
-    downloadCollage();
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.download = filename;
+    a.href = url;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
   }
+}
+
+document.getElementById('saveBtn').onclick = function () {
+  if (!lastBlob) return;
+  shareOrDownload(lastBlob, collageFileName());
 };
 
 document.getElementById('dlBtn').onclick = function () { downloadCollage(); };
 
+/* ---------- library (IndexedDB) ---------- */
+var DB_NAME = 'coordCollageLib';
+var STORE = 'collages';
+var libItems = [];
+var libUrls = [];
+var libUsageMB = null;
+var viewItem = null;
+
+function idbOpen() {
+  return new Promise(function (resolve, reject) {
+    var req = indexedDB.open(DB_NAME, 1);
+    req.onupgradeneeded = function () {
+      if (!req.result.objectStoreNames.contains(STORE)) {
+        req.result.createObjectStore(STORE, { keyPath: 'id', autoIncrement: true });
+      }
+    };
+    req.onsuccess = function () { resolve(req.result); };
+    req.onerror = function () { reject(req.error); };
+  });
+}
+
+function libAdd(name, buf) {
+  return idbOpen().then(function (db) {
+    return new Promise(function (resolve, reject) {
+      var tx = db.transaction(STORE, 'readwrite');
+      tx.objectStore(STORE).add({ name: name, data: buf, type: 'image/jpeg', created: Date.now() });
+      tx.oncomplete = function () { db.close(); resolve(); };
+      tx.onerror = function () { db.close(); reject(tx.error); };
+    });
+  });
+}
+
+function libAll() {
+  return idbOpen().then(function (db) {
+    return new Promise(function (resolve, reject) {
+      var req = db.transaction(STORE, 'readonly').objectStore(STORE).getAll();
+      req.onsuccess = function () { db.close(); resolve(req.result || []); };
+      req.onerror = function () { db.close(); reject(req.error); };
+    });
+  });
+}
+
+function libDelete(id) {
+  return idbOpen().then(function (db) {
+    return new Promise(function (resolve, reject) {
+      var tx = db.transaction(STORE, 'readwrite');
+      tx.objectStore(STORE).delete(id);
+      tx.oncomplete = function () { db.close(); resolve(); };
+      tx.onerror = function () { db.close(); reject(tx.error); };
+    });
+  });
+}
+
+function libRename(id, name) {
+  return idbOpen().then(function (db) {
+    return new Promise(function (resolve, reject) {
+      var tx = db.transaction(STORE, 'readwrite');
+      var store = tx.objectStore(STORE);
+      var req = store.get(id);
+      req.onsuccess = function () {
+        if (req.result) { var it = req.result; it.name = name; store.put(it); }
+      };
+      tx.oncomplete = function () { db.close(); resolve(); };
+      tx.onerror = function () { db.close(); reject(tx.error); };
+    });
+  });
+}
+
+function fmtDate(ts) {
+  var d = new Date(ts);
+  function p2(n) { return (n < 10 ? '0' : '') + n; }
+  return d.getFullYear() + '/' + p2(d.getMonth() + 1) + '/' + p2(d.getDate()) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes());
+}
+
+function libRenderInfo(shown, q) {
+  var t = '全部で' + libItems.length + '件';
+  if (q) t += '（検索で' + shown + '件）';
+  if (libUsageMB !== null) t += '・使用量 約' + libUsageMB + 'MB';
+  document.getElementById('libInfo').textContent = t;
+}
+
+function libRender() {
+  var q = (document.getElementById('libSearch').value || '').trim().toLowerCase();
+  var grid = document.getElementById('libGrid');
+  libUrls.forEach(function (u) { URL.revokeObjectURL(u); });
+  libUrls = [];
+  grid.innerHTML = '';
+  var shown = 0;
+  libItems.forEach(function (it) {
+    if (q && it.name.toLowerCase().indexOf(q) === -1) return;
+    shown++;
+    var blob = new Blob([it.data], { type: it.type || 'image/jpeg' });
+    var url = URL.createObjectURL(blob);
+    libUrls.push(url);
+    var card = document.createElement('div');
+    card.className = 'libItem';
+    var img = document.createElement('img');
+    img.src = url;
+    img.alt = it.name;
+    img.onclick = (function (item, b) {
+      return function () { openView(item, b); };
+    })(it, blob);
+    card.appendChild(img);
+    var meta = document.createElement('div');
+    meta.className = 'meta';
+    var nm = document.createElement('div');
+    nm.className = 'nm';
+    nm.textContent = it.name;
+    var dt = document.createElement('div');
+    dt.className = 'dt';
+    dt.textContent = fmtDate(it.created);
+    meta.appendChild(nm);
+    meta.appendChild(dt);
+    card.appendChild(meta);
+    grid.appendChild(card);
+  });
+  libRenderInfo(shown, q);
+}
+
+function libRefresh() {
+  libAll().then(function (items) {
+    items.sort(function (a, b) { return b.created - a.created; });
+    libItems = items;
+    libRender();
+    if (navigator.storage && navigator.storage.estimate) {
+      navigator.storage.estimate().then(function (e) {
+        if (e && typeof e.usage === 'number') {
+          libUsageMB = Math.round(e.usage / 104857.6) / 10;
+          libRender();
+        }
+      }).catch(function () {});
+    }
+  }).catch(function () {
+    document.getElementById('libInfo').textContent = '保管庫を開けませんでした。ブラウザの設定で保存が制限されている可能性があります。';
+  });
+}
+
+function openView(it, blob) {
+  closeView();
+  var url = URL.createObjectURL(blob);
+  viewItem = { id: it.id, name: it.name, blob: blob, url: url };
+  document.getElementById('viewImg').src = url;
+  document.getElementById('viewName').textContent = it.name;
+  document.getElementById('viewRename').value = it.name;
+  document.getElementById('viewModal').classList.add('open');
+}
+
+function closeView() {
+  if (viewItem) { URL.revokeObjectURL(viewItem.url); viewItem = null; }
+  document.getElementById('viewModal').classList.remove('open');
+}
+
+document.getElementById('viewCloseBtn').onclick = function () { closeView(); };
+document.getElementById('viewSaveBtn').onclick = function () {
+  if (viewItem) shareOrDownload(viewItem.blob, viewItem.name + '.jpg');
+};
+document.getElementById('viewDelBtn').onclick = function () {
+  if (!viewItem) return;
+  if (!confirm('「' + viewItem.name + '」を消しますか？')) return;
+  libDelete(viewItem.id).then(function () { closeView(); libRefresh(); });
+};
+document.getElementById('viewRenameBtn').onclick = function () {
+  if (!viewItem) return;
+  var nn = document.getElementById('viewRename').value.trim();
+  if (!nn) { alert('名前を入れてください。'); return; }
+  libRename(viewItem.id, nn).then(function () {
+    viewItem.name = nn;
+    document.getElementById('viewName').textContent = nn;
+    libRefresh();
+  });
+};
+document.getElementById('libSearch').addEventListener('input', libRender);
+
+document.getElementById('regBtn').onclick = function () {
+  if (!lastBlob) return;
+  var name = document.getElementById('regName').value.trim();
+  if (!name) { alert('名前を入れてください。'); return; }
+  var btn = document.getElementById('regBtn');
+  btn.disabled = true;
+  var getBuf;
+  if (lastBlob.arrayBuffer) {
+    getBuf = lastBlob.arrayBuffer();
+  } else {
+    getBuf = new Promise(function (res) {
+      var r = new FileReader();
+      r.onload = function () { res(r.result); };
+      r.readAsArrayBuffer(lastBlob);
+    });
+  }
+  getBuf.then(function (buf) {
+    return libAdd(name, buf);
+  }).then(function () {
+    btn.disabled = false;
+    document.getElementById('regRow').style.display = 'none';
+    document.getElementById('regDone').style.display = 'block';
+    libRefresh();
+  }).catch(function () {
+    btn.disabled = false;
+    alert('登録できませんでした。ブラウザの保存が制限されている可能性があります。');
+  });
+};
+
 render();
+libRefresh();
 </script>
 </body>
 </html>
