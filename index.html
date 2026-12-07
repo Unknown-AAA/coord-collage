@@ -112,6 +112,10 @@
   <div class="panel">
     <h2>4. 登録したコラージュ</h2>
     <div class="row">
+      <button id="folderPickBtn">保存先フォルダを選ぶ</button>
+    </div>
+    <p class="note" id="folderStatus">読み込み中…</p>
+    <div class="row">
       <input type="text" id="libSearch" placeholder="名前で検索">
     </div>
     <p class="note" id="libInfo">読み込み中…</p>
@@ -839,16 +843,120 @@ var viewItem = null;
 
 function idbOpen() {
   return new Promise(function (resolve, reject) {
-    var req = indexedDB.open(DB_NAME, 1);
+    var req = indexedDB.open(DB_NAME, 2);
     req.onupgradeneeded = function () {
-      if (!req.result.objectStoreNames.contains(STORE)) {
-        req.result.createObjectStore(STORE, { keyPath: 'id', autoIncrement: true });
+      var db = req.result;
+      if (!db.objectStoreNames.contains(STORE)) {
+        db.createObjectStore(STORE, { keyPath: 'id', autoIncrement: true });
+      }
+      if (!db.objectStoreNames.contains('settings')) {
+        db.createObjectStore('settings', { keyPath: 'key' });
       }
     };
     req.onsuccess = function () { resolve(req.result); };
     req.onerror = function () { reject(req.error); };
   });
 }
+
+function settingsGet(key) {
+  return idbOpen().then(function (db) {
+    return new Promise(function (resolve, reject) {
+      var req = db.transaction('settings', 'readonly').objectStore('settings').get(key);
+      req.onsuccess = function () { db.close(); resolve(req.result ? req.result.value : null); };
+      req.onerror = function () { db.close(); reject(req.error); };
+    });
+  });
+}
+
+function settingsPut(key, value) {
+  return idbOpen().then(function (db) {
+    return new Promise(function (resolve, reject) {
+      var tx = db.transaction('settings', 'readwrite');
+      tx.objectStore('settings').put({ key: key, value: value });
+      tx.oncomplete = function () { db.close(); resolve(); };
+      tx.onerror = function () { db.close(); reject(tx.error); };
+    });
+  });
+}
+
+/* ---------- save to a local folder (Chrome on Mac, no server) ---------- */
+var dirHandle = null;
+
+function updateFolderUI() {
+  var st = document.getElementById('folderStatus');
+  var btn = document.getElementById('folderPickBtn');
+  if (!window.showDirectoryPicker) {
+    st.textContent = 'フォルダ保存はMacのChromeでのみ使えます（今のブラウザでは使えません）。';
+    btn.style.display = 'none';
+    return;
+  }
+  if (dirHandle) {
+    st.textContent = '保存先フォルダ：' + dirHandle.name + '（登録すると同時に「名前.jpg」でも保存されます）';
+    btn.textContent = '保存先フォルダを変更';
+  } else {
+    st.textContent = '保存先フォルダは未設定です。選ぶと、登録と同時にそのフォルダへも「名前.jpg」で保存されます。';
+    btn.textContent = '保存先フォルダを選ぶ';
+  }
+}
+
+function loadDirHandle() {
+  settingsGet('dirHandle').then(function (h) {
+    dirHandle = h || null;
+    updateFolderUI();
+  }).catch(function () { updateFolderUI(); });
+}
+
+function sanitizeFileName(name) {
+  var s = (name || '').replace(/[\\/:*?"<>|]/g, '_').trim();
+  if (!s) s = 'collage';
+  if (s.length > 80) s = s.slice(0, 80);
+  return s;
+}
+
+function saveToFolder(blob, baseName) {
+  if (!dirHandle) return Promise.resolve(false);
+  var ensurePerm = function () {
+    if (!dirHandle.queryPermission) return Promise.resolve(true);
+    return dirHandle.queryPermission({ mode: 'readwrite' }).then(function (p) {
+      if (p === 'granted') return true;
+      if (!dirHandle.requestPermission) return false;
+      return dirHandle.requestPermission({ mode: 'readwrite' }).then(function (p2) {
+        return p2 === 'granted';
+      }).catch(function () { return false; });
+    }).catch(function () { return false; });
+  };
+  return ensurePerm().then(function (ok) {
+    if (!ok) return false;
+    var base = sanitizeFileName(baseName);
+    var tryName = function (n) {
+      var fname = n === 1 ? base + '.jpg' : base + '_' + n + '.jpg';
+      return dirHandle.getFileHandle(fname, { create: false }).then(function () {
+        return tryName(n + 1);
+      }).catch(function () {
+        return dirHandle.getFileHandle(fname, { create: true }).then(function (fh) {
+          return { fh: fh, fname: fname };
+        });
+      });
+    };
+    return tryName(1).then(function (r) {
+      return r.fh.createWritable().then(function (w) {
+        return w.write(blob).then(function () { return w.close(); });
+      }).then(function () { return r.fname; });
+    });
+  }).catch(function () { return false; });
+}
+
+document.getElementById('folderPickBtn').onclick = function () {
+  if (!window.showDirectoryPicker) return;
+  window.showDirectoryPicker().then(function (h) {
+    dirHandle = h;
+    return settingsPut('dirHandle', h).then(function () {
+      if (h.requestPermission) {
+        return h.requestPermission({ mode: 'readwrite' }).catch(function () {});
+      }
+    });
+  }).then(function () { updateFolderUI(); }).catch(function () { updateFolderUI(); });
+};
 
 function libAdd(name, buf) {
   return idbOpen().then(function (db) {
@@ -1021,9 +1129,19 @@ document.getElementById('regBtn').onclick = function () {
   getBuf.then(function (buf) {
     return libAdd(name, buf);
   }).then(function () {
+    return saveToFolder(lastBlob, name);
+  }).then(function (savedToFolder) {
     btn.disabled = false;
     document.getElementById('regRow').style.display = 'none';
-    document.getElementById('regDone').style.display = 'block';
+    var done = document.getElementById('regDone');
+    done.style.display = 'block';
+    if (dirHandle && savedToFolder) {
+      done.textContent = '登録しました。フォルダにも「' + savedToFolder + '」で保存しました。下の「4. 登録したコラージュ」から呼び出せます。';
+    } else if (dirHandle) {
+      done.textContent = '登録しました（フォルダへの保存はできませんでした。フォルダの許可の状態を確認してください）。';
+    } else {
+      done.textContent = '登録しました。下の「4. 登録したコラージュ」から呼び出せます。';
+    }
     libRefresh();
   }).catch(function () {
     btn.disabled = false;
@@ -1033,6 +1151,8 @@ document.getElementById('regBtn').onclick = function () {
 
 render();
 libRefresh();
+updateFolderUI();
+loadDirHandle();
 </script>
 </body>
 </html>
