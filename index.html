@@ -60,6 +60,7 @@
   #camHint { font-size: 12px; color: #bcd; text-align: center; margin-bottom: 10px; }
   #camBar .row { justify-content: center; }
   #camBar button { background: #2b3c52; color: #fff; border-color: #48607f; }
+  #camSelect { font: inherit; font-size: 14px; padding: 8px; border-radius: 9px; border: 1px solid #48607f; background: #fff; color: #223; flex: 1; min-width: 0; }
   #camBar button.primary { background: #4a90d9; border-color: #4a90d9; }
   #flash { position: fixed; inset: 0; background: #fff; opacity: 0; pointer-events: none; transition: opacity .35s; z-index: 60; }
 </style>
@@ -132,6 +133,9 @@
   <div id="camBar">
     <div id="camStatus">QRを探しています…</div>
     <div id="camHint">近づけすぎるとボケちゃいます。ピントが合う距離（15〜20cmくらい）まで離して、枠の中に入れてください</div>
+    <div class="row" id="camSelRow" style="display:none; margin-bottom:10px;">
+      <select id="camSelect"></select>
+    </div>
     <div class="row">
       <button class="primary" id="shutterBtn">今すぐ撮影</button>
       <button id="camCancel">やめる</button>
@@ -594,6 +598,75 @@ var camModal = document.getElementById('camModal');
 var camVideo = document.getElementById('camVideo');
 var camStatus = document.getElementById('camStatus');
 
+var camDeviceId = null;
+
+function listCameras() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return Promise.resolve();
+  return navigator.mediaDevices.enumerateDevices().then(function (devs) {
+    var sel = document.getElementById('camSelect');
+    var vids = devs.filter(function (d) { return d.kind === 'videoinput'; });
+    sel.innerHTML = '';
+    vids.forEach(function (d, i) {
+      var opt = document.createElement('option');
+      opt.value = d.deviceId;
+      opt.textContent = d.label || ('カメラ' + (i + 1));
+      sel.appendChild(opt);
+    });
+    var cur = null;
+    if (camStream) {
+      var tr = camStream.getVideoTracks()[0];
+      if (tr && tr.getSettings) cur = tr.getSettings().deviceId;
+    }
+    if (camDeviceId && vids.some(function (d) { return d.deviceId === camDeviceId; })) {
+      sel.value = camDeviceId;
+    } else if (cur) {
+      sel.value = cur;
+    }
+    document.getElementById('camSelRow').style.display = vids.length > 1 ? 'flex' : 'none';
+  }).catch(function () {});
+}
+
+function startCamera() {
+  var video = { width: { ideal: 1920 }, height: { ideal: 1080 } };
+  if (camDeviceId) video.deviceId = { exact: camDeviceId };
+  else video.facingMode = 'environment';
+  navigator.mediaDevices.getUserMedia({ video: video, audio: false })
+    .then(function (stream) {
+      camStream = stream;
+      try {
+        var track = stream.getVideoTracks()[0];
+        if (track && track.getSettings) {
+          var actual = track.getSettings().deviceId;
+          if (actual) camDeviceId = actual;
+        }
+        if (track && track.applyConstraints) {
+          track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(function () {});
+        }
+      } catch (e) {}
+      camVideo.srcObject = stream;
+      return camVideo.play();
+    })
+    .then(function () { listCameras(); startDetect(); })
+    .catch(function () {
+      if (camDeviceId) {
+        // the remembered camera is not available now: fall back to the default
+        camDeviceId = null;
+        try { localStorage.removeItem('coordCollageCamId'); } catch (e) {}
+        startCamera();
+        return;
+      }
+      camStatus.textContent = 'カメラを開けませんでした。許可の状態を確認してください。';
+    });
+}
+
+function stopStream() {
+  if (camTimer) { clearInterval(camTimer); camTimer = null; }
+  if (camStream) {
+    camStream.getTracks().forEach(function (t) { t.stop(); });
+    camStream = null;
+  }
+}
+
 function openCamera(idx) {
   camTargetIndex = idx;
   lastHit = null;
@@ -604,33 +677,12 @@ function openCamera(idx) {
     camStatus.textContent = 'このブラウザではカメラが使えません。「写真から」をお試しください。';
     return;
   }
-  navigator.mediaDevices.getUserMedia({
-    video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } },
-    audio: false
-  })
-    .then(function (stream) {
-      camStream = stream;
-      try {
-        var track = stream.getVideoTracks()[0];
-        if (track && track.applyConstraints) {
-          track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(function () {});
-        }
-      } catch (e) {}
-      camVideo.srcObject = stream;
-      return camVideo.play();
-    })
-    .then(function () { startDetect(); })
-    .catch(function () {
-      camStatus.textContent = 'カメラを開けませんでした。許可の状態を確認してください。';
-    });
+  try { camDeviceId = localStorage.getItem('coordCollageCamId') || null; } catch (e) { camDeviceId = null; }
+  listCameras().then(function () { startCamera(); });
 }
 
 function closeCamera() {
-  if (camTimer) { clearInterval(camTimer); camTimer = null; }
-  if (camStream) {
-    camStream.getTracks().forEach(function (t) { t.stop(); });
-    camStream = null;
-  }
+  stopStream();
   camVideo.srcObject = null;
   camModal.classList.remove('open');
   camTargetIndex = null;
@@ -639,6 +691,16 @@ function closeCamera() {
 }
 
 document.getElementById('camCancel').onclick = closeCamera;
+document.getElementById('camSelect').addEventListener('change', function () {
+  var v = document.getElementById('camSelect').value;
+  if (!v || v === camDeviceId) return;
+  camDeviceId = v;
+  try { localStorage.setItem('coordCollageCamId', v); } catch (e) {}
+  camStatus.textContent = 'カメラを切り替えています…';
+  stopStream();
+  camVideo.srcObject = null;
+  startCamera();
+});
 document.getElementById('shutterBtn').onclick = function () { captureFrame(); };
 
 function startDetect() {
