@@ -119,6 +119,21 @@
     </div>
     <p class="note" id="folderStatus">読み込み中…</p>
     <div class="row">
+      <button id="libImportBtn">作ったコラージュを登録する</button>
+      <input type="file" id="libImportFile" accept="image/*" style="display:none;">
+    </div>
+    <div id="libImportPanel" style="display:none;">
+      <img id="libImportPreview" alt="登録するコラージュ" style="max-width:100%; border-radius:10px; margin:6px 0;">
+      <div class="row">
+        <input type="text" id="libImportName" placeholder="コラージュの名前">
+      </div>
+      <div class="row">
+        <button class="primary" id="libImportSave">この名前で登録</button>
+        <button id="libImportCancel">やめる</button>
+      </div>
+    </div>
+    <p class="note" id="libImportDone" style="display:none;">登録しました。</p>
+    <div class="row">
       <input type="text" id="libSearch" placeholder="名前で検索">
     </div>
     <p class="note" id="libInfo">読み込み中…</p>
@@ -1232,6 +1247,71 @@ document.getElementById('viewRenameBtn').onclick = function () {
   });
 };
 document.getElementById('libSearch').addEventListener('input', libRender);
+
+/* ---------- import an already-made collage image ---------- */
+var importState = null;
+document.getElementById('libImportBtn').onclick = function () {
+  var fi = document.getElementById('libImportFile');
+  fi.value = '';
+  fi.click();
+};
+document.getElementById('libImportFile').addEventListener('change', function () {
+  var fi = document.getElementById('libImportFile');
+  if (!fi.files || fi.files.length === 0) return;
+  var f = fi.files[0];
+  loadImageFromFile(f).then(function (d) {
+    var c = document.createElement('canvas');
+    c.width = d.img.naturalWidth; c.height = d.img.naturalHeight;
+    c.getContext('2d').drawImage(d.img, 0, 0);
+    URL.revokeObjectURL(d.url);
+    return new Promise(function (res) { c.toBlob(res, 'image/jpeg', 0.92); });
+  }).then(function (blob) {
+    if (!blob) return;
+    if (importState) URL.revokeObjectURL(importState.url);
+    importState = { blob: blob, url: URL.createObjectURL(blob) };
+    document.getElementById('libImportPreview').src = importState.url;
+    var base = (f.name || '').replace(/\.[^.]+$/, '').trim();
+    document.getElementById('libImportName').value = base || 'コラージュ';
+    document.getElementById('libImportDone').style.display = 'none';
+    document.getElementById('libImportPanel').style.display = 'block';
+  }).catch(function () { alert('画像を読み込めませんでした。'); });
+});
+document.getElementById('libImportCancel').onclick = function () {
+  document.getElementById('libImportPanel').style.display = 'none';
+  if (importState) { URL.revokeObjectURL(importState.url); importState = null; }
+};
+document.getElementById('libImportSave').onclick = function () {
+  if (!importState) return;
+  var name = document.getElementById('libImportName').value.trim();
+  if (!name) { alert('名前を入れてください。'); return; }
+  var btn = document.getElementById('libImportSave');
+  btn.disabled = true;
+  var blob = importState.blob;
+  var getBuf;
+  if (blob.arrayBuffer) {
+    getBuf = blob.arrayBuffer();
+  } else {
+    getBuf = new Promise(function (res) {
+      var r = new FileReader();
+      r.onload = function () { res(r.result); };
+      r.readAsArrayBuffer(blob);
+    });
+  }
+  getBuf.then(function (buf) { return libAdd(name, buf); })
+    .then(function () { return saveToFolder(blob, name); })
+    .then(function (savedName) {
+      btn.disabled = false;
+      document.getElementById('libImportPanel').style.display = 'none';
+      if (importState) { URL.revokeObjectURL(importState.url); importState = null; }
+      var done = document.getElementById('libImportDone');
+      done.textContent = savedName ? ('登録しました。フォルダにも「' + savedName + '」で保存しました。') : '登録しました。';
+      done.style.display = 'block';
+      libRefresh();
+    }).catch(function () {
+      btn.disabled = false;
+      alert('登録できませんでした。');
+    });
+};
 
 document.getElementById('regBtn').onclick = function () {
   if (!lastBlob) return;
