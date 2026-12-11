@@ -33,6 +33,15 @@
   #vname { font-size: 15px; text-align: center; margin-bottom: 8px; word-break: break-all; }
   #vbar .row { justify-content: space-between; }
   #vbar button { background: #fff; border-color: #fff; color: #234; font-size: 16px; padding: 10px 18px; }
+  /* duplicate-name dialog */
+  #dupModal { position: fixed; inset: 0; background: rgba(10, 25, 40, .55); display: none; z-index: 60; align-items: center; justify-content: center; padding: 16px; }
+  #dupModal.open { display: flex; }
+  #dupCard { background: #fff; border-radius: 14px; padding: 16px; max-width: 420px; width: 100%; text-align: center; }
+  #dupCount { font-size: 13px; color: #567; margin-bottom: 8px; }
+  #dupImg { max-width: 100%; max-height: 38vh; border-radius: 8px; background: #f4f9fd; }
+  #dupName { font-size: 16px; font-weight: bold; margin: 10px 0 2px; word-break: break-all; }
+  .dupText { font-size: 13px; color: #567; margin: 4px 0 12px; }
+  #dupCard .row { justify-content: center; margin-top: 8px; flex-wrap: wrap; }
 </style>
 </head>
 <body>
@@ -59,6 +68,23 @@
     <button id="clearImported" style="display:none">読み込んだ分を全部消す</button>
   </div>
 </footer>
+
+<div id="dupModal">
+  <div id="dupCard">
+    <div id="dupCount"></div>
+    <img id="dupImg" alt="取り込もうとしている画像">
+    <div id="dupName"></div>
+    <p class="dupText">同じ名前の画像がすでに保存されています。この画像で上書きしますか？</p>
+    <div class="row">
+      <button class="primary" id="dupOverwrite">上書き保存</button>
+      <button id="dupSkip">保存しない</button>
+    </div>
+    <div class="row">
+      <button id="dupOverwriteAll">残り全部を上書き</button>
+      <button id="dupSkipAll">残り全部を保存しない</button>
+    </div>
+  </div>
+</div>
 
 <div id="viewer">
   <div id="stage"><img id="stageImg" alt="コラージュ"></div>
@@ -207,21 +233,98 @@ document.getElementById('search').addEventListener('input', render);
 document.getElementById('importBtn').onclick = function () {
   document.getElementById('importFile').click();
 };
+function importedHas(name) {
+  if (!viewerDb) return Promise.resolve(false);
+  return new Promise(function (resolve) {
+    var req = viewerDb.transaction('items', 'readonly').objectStore('items').getKey(name);
+    req.onsuccess = function () { resolve(req.result !== undefined); };
+    req.onerror = function () { resolve(false); };
+  });
+}
+
 document.getElementById('importFile').addEventListener('change', function (ev) {
   var files = Array.prototype.slice.call(ev.target.files || []);
   ev.target.value = '';
   if (!files.length) return;
+  var loaded = [];
   var chain = Promise.resolve();
   files.forEach(function (f) {
     chain = chain.then(function () {
       return f.arrayBuffer().then(function (buf) {
-        var name = f.name.replace(/\.[^.]+$/, '');
-        return saveImported(name, buf, f.type || 'image/jpeg');
+        loaded.push({ name: f.name.replace(/\.[^.]+$/, ''), buf: buf, type: f.type || 'image/jpeg' });
       });
     });
   });
-  chain.then(refresh);
+  chain.then(function () {
+    var fresh = [], dups = [];
+    var seq = Promise.resolve();
+    loaded.forEach(function (it) {
+      seq = seq.then(function () {
+        return importedHas(it.name).then(function (has) {
+          (has ? dups : fresh).push(it);
+        });
+      });
+    });
+    return seq.then(function () {
+      var saveChain = Promise.resolve();
+      fresh.forEach(function (it) {
+        saveChain = saveChain.then(function () { return saveImported(it.name, it.buf, it.type); });
+      });
+      return saveChain.then(function () { return handleDuplicates(dups); });
+    });
+  }).then(refresh);
 });
+
+/* ---------- duplicate-name choice ---------- */
+var dupState = null;
+function handleDuplicates(dups) {
+  if (!dups.length) return Promise.resolve();
+  return new Promise(function (resolve) {
+    dupState = { list: dups, idx: 0, resolve: resolve, url: null };
+    showDup();
+  });
+}
+function showDup() {
+  var st = dupState;
+  if (!st) return;
+  if (st.idx >= st.list.length) {
+    document.getElementById('dupModal').classList.remove('open');
+    if (st.url) URL.revokeObjectURL(st.url);
+    dupState = null;
+    st.resolve();
+    return;
+  }
+  var it = st.list[st.idx];
+  document.getElementById('dupCount').textContent = '同じ名前の画像があります（' + (st.idx + 1) + ' / ' + st.list.length + ' 件）';
+  document.getElementById('dupName').textContent = it.name;
+  if (st.url) URL.revokeObjectURL(st.url);
+  st.url = URL.createObjectURL(new Blob([it.buf], { type: it.type }));
+  document.getElementById('dupImg').src = st.url;
+  document.getElementById('dupModal').classList.add('open');
+}
+function dupDecision(overwrite, rest) {
+  var st = dupState;
+  if (!st) return;
+  if (rest) {
+    var restChain = Promise.resolve();
+    if (overwrite) {
+      for (var i = st.idx; i < st.list.length; i++) {
+        (function (it) {
+          restChain = restChain.then(function () { return saveImported(it.name, it.buf, it.type); });
+        })(st.list[i]);
+      }
+    }
+    restChain.then(function () { st.idx = st.list.length; showDup(); });
+    return;
+  }
+  var it = st.list[st.idx];
+  var p = overwrite ? saveImported(it.name, it.buf, it.type) : Promise.resolve();
+  p.then(function () { st.idx++; showDup(); });
+}
+document.getElementById('dupOverwrite').onclick = function () { dupDecision(true, false); };
+document.getElementById('dupSkip').onclick = function () { dupDecision(false, false); };
+document.getElementById('dupOverwriteAll').onclick = function () { dupDecision(true, true); };
+document.getElementById('dupSkipAll').onclick = function () { dupDecision(false, true); };
 
 document.getElementById('clearImported').onclick = function () {
   if (!confirm('読み込んだ画像を全部消しますか？（登録データは消えません）')) return;
