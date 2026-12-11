@@ -64,6 +64,11 @@
   #camSelect { font: inherit; font-size: 14px; padding: 8px; border-radius: 9px; border: 1px solid #48607f; background: #fff; color: #223; flex: 1; min-width: 0; }
   #camBar button.primary { background: #4a90d9; border-color: #4a90d9; }
   #flash { position: fixed; inset: 0; background: #fff; opacity: 0; pointer-events: none; transition: opacity .35s; z-index: 60; }
+  #dupModal { position: fixed; inset: 0; background: rgba(10,25,40,.55); display: none; z-index: 70; align-items: center; justify-content: center; padding: 16px; }
+  #dupModal.open { display: flex; }
+  #dupCard { background: #fff; border-radius: 14px; padding: 18px; max-width: 400px; width: 100%; text-align: center; }
+  #dupNameText { font-size: 17px; font-weight: bold; margin: 6px 0; word-break: break-all; }
+  #dupText, .dupSub { font-size: 13px; color: #567; line-height: 1.6; }
 </style>
 </head>
 <body>
@@ -157,6 +162,17 @@
       <button class="primary" id="shutterBtn">今すぐ撮影</button>
       <button id="torchBtn" style="display:none;">ライトをつける</button>
       <button id="camCancel">やめる</button>
+    </div>
+  </div>
+</div>
+<div id="dupModal">
+  <div id="dupCard">
+    <p id="dupText">同じ名前のコラージュがすでに登録されています。</p>
+    <div id="dupNameText"></div>
+    <p class="dupSub">新しい画像で上書きしますか？</p>
+    <div class="row" style="justify-content:center;">
+      <button class="primary" id="dupOverwriteBtn">上書き保存</button>
+      <button id="dupSkipBtn">保存しない</button>
     </div>
   </div>
 </div>
@@ -1118,7 +1134,7 @@ function sanitizeFileName(name) {
   return s;
 }
 
-function saveToFolder(blob, baseName) {
+function saveToFolder(blob, baseName, overwrite) {
   if (!dirHandle) return Promise.resolve(false);
   var ensurePerm = function () {
     if (!dirHandle.queryPermission) return Promise.resolve(true);
@@ -1133,6 +1149,17 @@ function saveToFolder(blob, baseName) {
   return ensurePerm().then(function (ok) {
     if (!ok) return false;
     var base = sanitizeFileName(baseName);
+    var writeTo = function (r) {
+      return r.fh.createWritable().then(function (w) {
+        return w.write(blob).then(function () { return w.close(); });
+      }).then(function () { return r.fname; });
+    };
+    if (overwrite) {
+      // Replace the same-name file instead of adding a _2 suffix.
+      return dirHandle.getFileHandle(base + '.jpg', { create: true }).then(function (fh) {
+        return writeTo({ fh: fh, fname: base + '.jpg' });
+      });
+    }
     var tryName = function (n) {
       var fname = n === 1 ? base + '.jpg' : base + '_' + n + '.jpg';
       return dirHandle.getFileHandle(fname, { create: false }).then(function () {
@@ -1143,11 +1170,7 @@ function saveToFolder(blob, baseName) {
         });
       });
     };
-    return tryName(1).then(function (r) {
-      return r.fh.createWritable().then(function (w) {
-        return w.write(blob).then(function () { return w.close(); });
-      }).then(function () { return r.fname; });
-    });
+    return tryName(1).then(writeTo);
   }).catch(function () { return false; });
 }
 
@@ -1173,6 +1196,50 @@ function libAdd(name, buf) {
     });
   });
 }
+
+function libFindByName(name) {
+  return libAll().then(function (list) {
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].name === name) return list[i];
+    }
+    return null;
+  });
+}
+
+function libReplace(id, name, buf) {
+  return idbOpen().then(function (db) {
+    return new Promise(function (resolve, reject) {
+      var tx = db.transaction(STORE, 'readwrite');
+      tx.objectStore(STORE).put({ id: id, name: name, data: buf, type: 'image/jpeg', created: Date.now() });
+      tx.oncomplete = function () { db.close(); resolve(); };
+      tx.onerror = function () { db.close(); reject(tx.error); };
+    });
+  });
+}
+
+// Duplicate-name choice at registration time.
+// Resolves {action: 'new' | 'overwrite' | 'skip', existing: record|null}.
+var dupPending = null;
+function askDuplicate(name) {
+  return libFindByName(name).then(function (found) {
+    if (!found) return { action: 'new', existing: null };
+    return new Promise(function (resolve) {
+      dupPending = { resolve: resolve, existing: found };
+      document.getElementById('dupNameText').textContent = name;
+      document.getElementById('dupModal').classList.add('open');
+    });
+  });
+}
+function finishDup(action) {
+  document.getElementById('dupModal').classList.remove('open');
+  if (dupPending) {
+    var p = dupPending;
+    dupPending = null;
+    p.resolve({ action: action, existing: p.existing });
+  }
+}
+document.getElementById('dupOverwriteBtn').onclick = function () { finishDup('overwrite'); };
+document.getElementById('dupSkipBtn').onclick = function () { finishDup('skip'); };
 
 function libAll() {
   return idbOpen().then(function (db) {
@@ -1364,14 +1431,30 @@ document.getElementById('libImportSave').onclick = function () {
       r.readAsArrayBuffer(blob);
     });
   }
-  getBuf.then(function (buf) { return libAdd(name, buf); })
-    .then(function () { return saveToFolder(blob, name); })
-    .then(function (savedName) {
+  getBuf.then(function (buf) {
+    return askDuplicate(name).then(function (res) {
+      if (res.action === 'skip') return { skipped: true };
+      var saveLib = res.action === 'overwrite'
+        ? libReplace(res.existing.id, name, buf)
+        : libAdd(name, buf);
+      return saveLib.then(function () {
+        return saveToFolder(blob, name, res.action === 'overwrite');
+      }).then(function (savedName) {
+        return { skipped: false, savedName: savedName };
+      });
+    });
+  })
+    .then(function (result) {
       btn.disabled = false;
+      var done = document.getElementById('libImportDone');
+      if (result.skipped) {
+        done.textContent = '同じ名前があったので、登録しませんでした。名前を変えて登録できます。';
+        done.style.display = 'block';
+        return;
+      }
       document.getElementById('libImportPanel').style.display = 'none';
       if (importState) { URL.revokeObjectURL(importState.url); importState = null; }
-      var done = document.getElementById('libImportDone');
-      done.textContent = savedName ? ('登録しました。フォルダにも「' + savedName + '」で保存しました。') : '登録しました。';
+      done.textContent = result.savedName ? ('登録しました。フォルダにも「' + result.savedName + '」で保存しました。') : '登録しました。';
       done.style.display = 'block';
       libRefresh();
     }).catch(function () {
@@ -1397,13 +1480,27 @@ document.getElementById('regBtn').onclick = function () {
     });
   }
   getBuf.then(function (buf) {
-    return libAdd(name, buf);
-  }).then(function () {
-    return saveToFolder(lastBlob, name);
-  }).then(function (savedToFolder) {
+    return askDuplicate(name).then(function (res) {
+      if (res.action === 'skip') return { skipped: true };
+      var saveLib = res.action === 'overwrite'
+        ? libReplace(res.existing.id, name, buf)
+        : libAdd(name, buf);
+      return saveLib.then(function () {
+        return saveToFolder(lastBlob, name, res.action === 'overwrite');
+      }).then(function (savedToFolder) {
+        return { skipped: false, savedToFolder: savedToFolder };
+      });
+    });
+  }).then(function (result) {
     btn.disabled = false;
-    document.getElementById('regRow').style.display = 'none';
     var done = document.getElementById('regDone');
+    if (result.skipped) {
+      done.style.display = 'block';
+      done.textContent = '同じ名前があったので、登録しませんでした。名前を変えて登録できます。';
+      return;
+    }
+    var savedToFolder = result.savedToFolder;
+    document.getElementById('regRow').style.display = 'none';
     done.style.display = 'block';
     if (dirHandle && savedToFolder) {
       done.textContent = '登録しました。フォルダにも「' + savedToFolder + '」で保存しました。下の「4. 登録したコラージュ」から呼び出せます。';
