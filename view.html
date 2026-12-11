@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>コラージュを見る（表示専用）</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body { margin: 0; font-family: "Hiragino Maru Gothic ProN", "Hiragino Sans", "Noto Sans JP", sans-serif; background: #eaf4fc; color: #223; }
+  header { position: sticky; top: 0; z-index: 5; background: #eaf4fc; padding: 12px 12px 8px; border-bottom: 2px solid #b9d9f2; }
+  h1 { font-size: 19px; margin: 0 0 8px; color: #2b6cb0; text-align: center; }
+  .row { display: flex; gap: 8px; }
+  #search { flex: 1; min-width: 0; font: inherit; font-size: 16px; padding: 10px 12px; border: 2px solid #b9cfe6; border-radius: 10px; background: #fff; color: #223; }
+  button { font: inherit; font-size: 15px; padding: 10px 14px; border-radius: 10px; border: 2px solid #7fb2dd; background: #fff; color: #2b6cb0; cursor: pointer; }
+  button.primary { background: #7fb2dd; color: #fff; font-weight: bold; }
+  #count { font-size: 13px; color: #567; text-align: center; margin: 8px 0 0; }
+  main { padding: 12px; max-width: 900px; margin: 0 auto; }
+  #grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  @media (min-width: 640px) { #grid { grid-template-columns: repeat(3, 1fr); } }
+  .card { background: #fff; border: 2px solid #dbe6f2; border-radius: 12px; overflow: hidden; cursor: pointer; }
+  .card img { width: 100%; display: block; aspect-ratio: 4 / 3; object-fit: cover; background: #f4f9fd; }
+  .card .nm { font-size: 13px; padding: 7px 8px; line-height: 1.35; word-break: break-all; }
+  .card .src { font-size: 11px; color: #89a; padding: 0 8px 7px; }
+  #empty { text-align: center; color: #567; font-size: 14px; line-height: 1.9; padding: 28px 12px; }
+  .note { font-size: 12px; color: #567; line-height: 1.7; margin: 14px 2px; }
+  footer { padding: 4px 12px 28px; max-width: 900px; margin: 0 auto; }
+  /* fullscreen viewer */
+  #viewer { position: fixed; inset: 0; background: #000; display: none; z-index: 50; flex-direction: column; }
+  #viewer.open { display: flex; }
+  #stage { flex: 1; overflow: hidden; position: relative; touch-action: none; }
+  #stageImg { position: absolute; left: 50%; top: 50%; max-width: 100%; max-height: 100%; transform: translate(-50%, -50%); user-select: none; -webkit-user-drag: none; }
+  #vbar { background: rgba(10, 20, 35, .92); color: #fff; padding: 10px 12px calc(10px + env(safe-area-inset-bottom)); }
+  #vname { font-size: 15px; text-align: center; margin-bottom: 8px; word-break: break-all; }
+  #vbar .row { justify-content: space-between; }
+  #vbar button { background: #fff; border-color: #fff; color: #234; font-size: 16px; padding: 10px 18px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>コラージュを見る</h1>
+  <div class="row">
+    <input type="text" id="search" placeholder="名前でさがす">
+    <button class="primary" id="importBtn">読み込む</button>
+  </div>
+  <div id="count"></div>
+  <input type="file" id="importFile" accept="image/*" multiple style="display:none">
+</header>
+<main>
+  <div id="grid"></div>
+  <div id="empty" style="display:none">
+    まだコラージュがありません。<br>
+    Macでは、登録したコラージュがそのまま出ます。<br>
+    スマホでは「読み込む」ボタンから、iCloud Driveの<br>「コラージュ」フォルダの画像を選んでください。
+  </div>
+  <p class="note">「読み込む」は、フォルダに保存された画像（名前がファイル名になります）をこの端末に取り込む機能です。取り込んだ画像はこのブラウザに保存されるので、ネットがなくても見られます。スマホでは、このページを「ホーム画面に追加」しておくと、データが消えにくくなります。</p>
+</main>
+<footer>
+  <div class="row">
+    <button id="clearImported" style="display:none">読み込んだ分を全部消す</button>
+  </div>
+</footer>
+
+<div id="viewer">
+  <div id="stage"><img id="stageImg" alt="コラージュ"></div>
+  <div id="vbar">
+    <div id="vname"></div>
+    <div class="row">
+      <button id="prevBtn">← 前</button>
+      <button id="closeBtn">閉じる</button>
+      <button id="nextBtn">次 →</button>
+    </div>
+  </div>
+</div>
+
+<script>
+'use strict';
+var items = []; // {name, url, source: 'lib' | 'file'}
+var viewList = [];
+var curIdx = -1;
+
+function openDb(name, version, store, keyPath) {
+  return new Promise(function (resolve, reject) {
+    var req = indexedDB.open(name, version);
+    req.onupgradeneeded = function () {
+      var db = req.result;
+      if (!db.objectStoreNames.contains(store)) {
+        db.createObjectStore(store, { keyPath: keyPath });
+      }
+    };
+    req.onsuccess = function () { resolve(req.result); };
+    req.onerror = function () { reject(req.error); };
+  });
+}
+
+function loadLibraryItems() {
+  // Same database the collage app uses; readable because this page is on the same site.
+  return new Promise(function (resolve) {
+    var req;
+    try { req = indexedDB.open('coordCollageLib', 2); } catch (e) { resolve([]); return; }
+    req.onsuccess = function () {
+      var db = req.result;
+      if (!db.objectStoreNames.contains('collages')) { resolve([]); return; }
+      var get = db.transaction('collages', 'readonly').objectStore('collages').getAll();
+      get.onsuccess = function () {
+        var list = (get.result || []).map(function (r) {
+          return {
+            name: r.name,
+            url: URL.createObjectURL(new Blob([r.data], { type: r.type || 'image/jpeg' })),
+            created: r.created || 0,
+            source: 'lib'
+          };
+        });
+        resolve(list);
+      };
+      get.onerror = function () { resolve([]); };
+    };
+    req.onerror = function () { resolve([]); };
+    // If the app was never used here, creating the DB is harmless; it stays empty.
+    req.onupgradeneeded = function () {};
+  });
+}
+
+var viewerDb = null;
+function loadImportedItems() {
+  return openDb('coordViewerLib', 1, 'items', 'name').then(function (db) {
+    viewerDb = db;
+    return new Promise(function (resolve) {
+      var get = db.transaction('items', 'readonly').objectStore('items').getAll();
+      get.onsuccess = function () {
+        var list = (get.result || []).map(function (r) {
+          return {
+            name: r.name,
+            url: URL.createObjectURL(new Blob([r.data], { type: r.type || 'image/jpeg' })),
+            created: r.created || 0,
+            source: 'file'
+          };
+        });
+        resolve(list);
+      };
+      get.onerror = function () { resolve([]); };
+    });
+  }).catch(function () { return []; });
+}
+
+function saveImported(name, buf, type) {
+  if (!viewerDb) return Promise.resolve();
+  return new Promise(function (resolve) {
+    var tx = viewerDb.transaction('items', 'readwrite');
+    tx.objectStore('items').put({ name: name, data: buf, type: type, created: Date.now() });
+    tx.oncomplete = resolve;
+    tx.onerror = resolve;
+  });
+}
+
+function clearImported() {
+  if (!viewerDb) return Promise.resolve();
+  return new Promise(function (resolve) {
+    var tx = viewerDb.transaction('items', 'readwrite');
+    tx.objectStore('items').clear();
+    tx.oncomplete = resolve;
+    tx.onerror = resolve;
+  });
+}
+
+function refresh() {
+  Promise.all([loadLibraryItems(), loadImportedItems()]).then(function (res) {
+    var byName = {};
+    res[1].forEach(function (it) { byName[it.name] = it; });
+    res[0].forEach(function (it) { byName[it.name] = it; }); // library wins on same name
+    items = Object.keys(byName).map(function (k) { return byName[k]; });
+    items.sort(function (a, b) { return (b.created || 0) - (a.created || 0); });
+    document.getElementById('clearImported').style.display = res[1].length ? '' : 'none';
+    render();
+  });
+}
+
+function render() {
+  var q = document.getElementById('search').value.trim();
+  viewList = items.filter(function (it) { return !q || it.name.indexOf(q) >= 0; });
+  var grid = document.getElementById('grid');
+  grid.innerHTML = '';
+  viewList.forEach(function (it, i) {
+    var card = document.createElement('div');
+    card.className = 'card';
+    var img = document.createElement('img');
+    img.src = it.url;
+    img.alt = it.name;
+    img.loading = 'lazy';
+    var nm = document.createElement('div');
+    nm.className = 'nm';
+    nm.textContent = it.name;
+    var src = document.createElement('div');
+    src.className = 'src';
+    src.textContent = it.source === 'lib' ? '登録データ' : '読み込み';
+    card.appendChild(img);
+    card.appendChild(nm);
+    card.appendChild(src);
+    card.onclick = function () { openViewer(i); };
+    grid.appendChild(card);
+  });
+  document.getElementById('count').textContent = items.length ? ('全部で ' + viewList.length + ' 件' + (q ? '（検索中）' : '')) : '';
+  document.getElementById('empty').style.display = items.length ? 'none' : 'block';
+}
+
+document.getElementById('search').addEventListener('input', render);
+
+document.getElementById('importBtn').onclick = function () {
+  document.getElementById('importFile').click();
+};
+document.getElementById('importFile').addEventListener('change', function (ev) {
+  var files = Array.prototype.slice.call(ev.target.files || []);
+  ev.target.value = '';
+  if (!files.length) return;
+  var chain = Promise.resolve();
+  files.forEach(function (f) {
+    chain = chain.then(function () {
+      return f.arrayBuffer().then(function (buf) {
+        var name = f.name.replace(/\.[^.]+$/, '');
+        return saveImported(name, buf, f.type || 'image/jpeg');
+      });
+    });
+  });
+  chain.then(refresh);
+});
+
+document.getElementById('clearImported').onclick = function () {
+  if (!confirm('読み込んだ画像を全部消しますか？（登録データは消えません）')) return;
+  clearImported().then(refresh);
+};
+
+/* ---------- fullscreen viewer with pinch zoom ---------- */
+var stage = document.getElementById('stage');
+var stageImg = document.getElementById('stageImg');
+var scale = 1, tx = 0, ty = 0;
+function applyTransform() {
+  stageImg.style.transform = 'translate(-50%, -50%) translate(' + tx + 'px,' + ty + 'px) scale(' + scale + ')';
+}
+function resetZoom() { scale = 1; tx = 0; ty = 0; applyTransform(); }
+
+function openViewer(i) {
+  curIdx = i;
+  var it = viewList[i];
+  if (!it) return;
+  stageImg.src = it.url;
+  document.getElementById('vname').textContent = it.name;
+  document.getElementById('viewer').classList.add('open');
+  resetZoom();
+}
+function closeViewer() {
+  document.getElementById('viewer').classList.remove('open');
+  curIdx = -1;
+}
+function stepViewer(d) {
+  if (curIdx < 0 || !viewList.length) return;
+  openViewer((curIdx + d + viewList.length) % viewList.length);
+}
+document.getElementById('closeBtn').onclick = closeViewer;
+document.getElementById('prevBtn').onclick = function () { stepViewer(-1); };
+document.getElementById('nextBtn').onclick = function () { stepViewer(1); };
+
+var pointers = {};
+var pinchDist = 0;
+stage.addEventListener('pointerdown', function (e) {
+  pointers[e.pointerId] = { x: e.clientX, y: e.clientY };
+  stage.setPointerCapture(e.pointerId);
+  if (Object.keys(pointers).length === 2) {
+    var ps = Object.values(pointers);
+    pinchDist = Math.hypot(ps[0].x - ps[1].x, ps[0].y - ps[1].y);
+  }
+});
+stage.addEventListener('pointermove', function (e) {
+  if (!pointers[e.pointerId]) return;
+  var prev = pointers[e.pointerId];
+  pointers[e.pointerId] = { x: e.clientX, y: e.clientY };
+  var keys = Object.keys(pointers);
+  if (keys.length === 1) {
+    if (scale > 1) {
+      tx += e.clientX - prev.x;
+      ty += e.clientY - prev.y;
+      applyTransform();
+    }
+  } else if (keys.length === 2) {
+    var ps = Object.values(pointers);
+    var d = Math.hypot(ps[0].x - ps[1].x, ps[0].y - ps[1].y);
+    if (pinchDist > 0) {
+      scale = Math.min(5, Math.max(1, scale * d / pinchDist));
+      if (scale === 1) { tx = 0; ty = 0; }
+      applyTransform();
+    }
+    pinchDist = d;
+  }
+});
+function endPointer(e) {
+  delete pointers[e.pointerId];
+  if (Object.keys(pointers).length < 2) pinchDist = 0;
+}
+stage.addEventListener('pointerup', endPointer);
+stage.addEventListener('pointercancel', endPointer);
+stage.addEventListener('dblclick', function () {
+  if (scale > 1) { resetZoom(); }
+  else { scale = 2.5; applyTransform(); }
+});
+stage.addEventListener('wheel', function (e) {
+  e.preventDefault();
+  scale = Math.min(5, Math.max(1, scale * (e.deltaY < 0 ? 1.12 : 0.89)));
+  if (scale === 1) { tx = 0; ty = 0; }
+  applyTransform();
+}, { passive: false });
+
+refresh();
+</script>
+</body>
+</html>
