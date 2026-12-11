@@ -155,6 +155,7 @@
     </div>
     <div class="row">
       <button class="primary" id="shutterBtn">今すぐ撮影</button>
+      <button id="torchBtn" style="display:none;">ライトをつける</button>
       <button id="camCancel">やめる</button>
     </div>
   </div>
@@ -472,6 +473,39 @@ function stretchContrast(cvs) {
   ctx.putImageData(id, 0, 0);
 }
 
+// Binarize in place with Otsu's threshold (helps with blur, haze and faded print).
+function binarize(cvs) {
+  var w = cvs.width, h = cvs.height;
+  var ctx = cvs.getContext('2d', { willReadFrequently: true });
+  var id = ctx.getImageData(0, 0, w, h);
+  var a = id.data, n = w * h;
+  var hist = new Array(256).fill(0);
+  var grays = new Uint8Array(n);
+  for (var i = 0; i < n; i++) {
+    var g = Math.round((a[i * 4] * 299 + a[i * 4 + 1] * 587 + a[i * 4 + 2] * 114) / 1000);
+    grays[i] = g;
+    hist[g]++;
+  }
+  var sum = 0, k;
+  for (k = 0; k < 256; k++) sum += k * hist[k];
+  var sumB = 0, wB = 0, maxVar = 0, thresh = 127;
+  for (var t = 0; t < 256; t++) {
+    wB += hist[t];
+    if (!wB) continue;
+    var wF = n - wB;
+    if (!wF) break;
+    sumB += t * hist[t];
+    var mB = sumB / wB, mF = (sum - sumB) / wF;
+    var between = wB * wF * (mB - mF) * (mB - mF);
+    if (between > maxVar) { maxVar = between; thresh = t; }
+  }
+  for (var j = 0; j < n; j++) {
+    var v = grays[j] > thresh ? 255 : 0;
+    a[j * 4] = v; a[j * 4 + 1] = v; a[j * 4 + 2] = v;
+  }
+  ctx.putImageData(id, 0, 0);
+}
+
 // Solve the perspective transform that maps unit square corners
 // (0,0),(1,0),(1,1),(0,1) to the given source corners.
 function perspectiveFromUnit(src) {
@@ -567,7 +601,8 @@ function canvasToData(canvas) {
 function detectWithStrategies(src) {
   var W = src.width, H = src.height;
   function attempt(mapScale, ox, oy, enhance) {
-    if (enhance) stretchContrast(work);
+    if (enhance === 'stretch') stretchContrast(work);
+    else if (enhance === 'binarize') binarize(work);
     return detectInCanvas(work).then(function (hit) {
       if (!hit || !hit.corners) return null;
       return {
@@ -595,9 +630,10 @@ function detectWithStrategies(src) {
     return { s: s, sx: sx, sy: sy };
   }
   var steps = [
-    function () { var s = drawFull(1400); return attempt(s, 0, 0, false); },
-    function () { var c = drawCenter(1400); return attempt(c.s, c.sx, c.sy, false); },
-    function () { var s2 = drawFull(1400); return attempt(s2, 0, 0, true); }
+    function () { var s = drawFull(1400); return attempt(s, 0, 0, null); },
+    function () { var c = drawCenter(1400); return attempt(c.s, c.sx, c.sy, null); },
+    function () { var s2 = drawFull(1400); return attempt(s2, 0, 0, 'stretch'); },
+    function () { var c2 = drawCenter(1400); return attempt(c2.s, c2.sx, c2.sy, 'binarize'); }
   ];
   var chain = Promise.resolve(null);
   steps.forEach(function (fn) {
@@ -718,6 +754,7 @@ function startCamera() {
         if (track && track.applyConstraints) {
           track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(function () {});
         }
+        setupTorchButton(track);
       } catch (e) {}
       camVideo.srcObject = stream;
       return camVideo.play();
@@ -741,6 +778,9 @@ function stopStream() {
     camStream.getTracks().forEach(function (t) { t.stop(); });
     camStream = null;
   }
+  torchOn = false;
+  var tb = document.getElementById('torchBtn');
+  if (tb) { tb.style.display = 'none'; tb.textContent = 'ライトをつける'; }
 }
 
 function openCamera(idx) {
@@ -779,6 +819,31 @@ document.getElementById('camSelect').addEventListener('change', function () {
 });
 document.getElementById('shutterBtn').onclick = function () { captureFrame(); };
 
+var torchOn = false;
+function setupTorchButton(track) {
+  var btn = document.getElementById('torchBtn');
+  torchOn = false;
+  btn.textContent = 'ライトをつける';
+  var supported = false;
+  try {
+    if (track && track.getCapabilities) {
+      var caps = track.getCapabilities();
+      supported = !!caps.torch;
+    }
+  } catch (e) {}
+  btn.style.display = supported ? '' : 'none';
+}
+document.getElementById('torchBtn').onclick = function () {
+  if (!camStream) return;
+  var track = camStream.getVideoTracks()[0];
+  if (!track || !track.applyConstraints) return;
+  var next = !torchOn;
+  track.applyConstraints({ advanced: [{ torch: next }] }).then(function () {
+    torchOn = next;
+    document.getElementById('torchBtn').textContent = torchOn ? 'ライトを消す' : 'ライトをつける';
+  }).catch(function () {});
+};
+
 function startDetect() {
   if ('BarcodeDetector' in window) {
     try { detector = new BarcodeDetector({ formats: ['qr_code'] }); } catch (e) { detector = null; }
@@ -795,20 +860,22 @@ function startDetect() {
     if (busy || !camVideo.videoWidth) return;
     busy = true;
     var vw = camVideo.videoWidth, vh = camVideo.videoHeight;
-    var strat = stratIdx++ % 3;
+    var strat = stratIdx++ % 4;
     var mapScale = 1, ox = 0, oy = 0;
     var wctx = work.getContext('2d', { willReadFrequently: true });
-    if (strat === 1) {
+    if (strat === 1 || strat === 3) {
       // center crop at native resolution: gives the QR the most pixels
-      var side = Math.round(Math.min(vw, vh) * 0.78);
+      var frac = strat === 1 ? 0.78 : 0.62;
+      var side = Math.round(Math.min(vw, vh) * frac);
       var sx = Math.round((vw - side) / 2), sy = Math.round((vh - side) / 2);
-      mapScale = Math.min(1, 1100 / side);
+      mapScale = Math.min(1, 1400 / side);
       work.width = Math.max(1, Math.round(side * mapScale));
       work.height = work.width;
       wctx.drawImage(camVideo, sx, sy, side, side, 0, 0, work.width, work.height);
       ox = sx; oy = sy;
+      if (strat === 3) binarize(work);
     } else {
-      mapScale = Math.min(1, 1024 / vw);
+      mapScale = Math.min(1, 1280 / vw);
       work.width = Math.max(1, Math.round(vw * mapScale));
       work.height = Math.max(1, Math.round(vh * mapScale));
       wctx.drawImage(camVideo, 0, 0, work.width, work.height);
